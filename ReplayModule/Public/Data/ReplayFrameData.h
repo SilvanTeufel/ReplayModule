@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #pragma once
 
@@ -177,9 +177,23 @@ struct REPLAYMODULE_API FReplayActorState
 	UPROPERTY()
 	int8 TeamId = -1;
 
-	/** Bit 0: is a building. Bit 1: was selectable by the recording player. Rest reserved. */
+	/**
+	 * Bit 0: is a building. Bit 1: was selectable by the recording player.
+	 * Bit 2: war beim Aufzeichnen VERSTECKT (eingeladen, getarnt, Aktor versteckt) - der
+	 *        Stellvertreter blendet dann alles aus, Meshes wie Niagara. Bewusst OHNE Nebel des
+	 *        Krieges, sonst verschwaende im Replay die halbe gegnerische Armee.
+	 * Rest reserved.
+	 */
 	UPROPERTY()
 	uint8 Flags = 0;
+
+	/**
+	 * Die getragene Ressource (Arbeiter, Logistiker): 0 = nichts, sonst Index + 1 in
+	 * FReplayRecording::CarryVisuals. Im Spiel eine Instanz in einer gepoolten ISM des
+	 * UResourceVisualManager - der Stellvertreter kennt die nicht und fehlte deshalb ganz.
+	 */
+	UPROPERTY()
+	uint8 CarryIndex = 0;
 
 	FReplayActorState() = default;
 
@@ -192,6 +206,9 @@ struct REPLAYMODULE_API FReplayActorState
 	void SetYawDegrees(float Yaw);
 
 	bool IsBuilding() const { return (Flags & 0x1) != 0; }
+
+	/** War die Einheit in diesem Bild versteckt? Siehe Bit 2 oben. */
+	bool IsHidden() const { return (Flags & 0x4) != 0; }
 };
 
 /**
@@ -222,6 +239,10 @@ struct REPLAYMODULE_API FReplayProjectileState
 
 	UPROPERTY()
 	int16 PitchCentiDegrees = 0;
+
+	/** Per-shot scale (the shooter's ProjectileScale). Recordings from before this field read 1. */
+	UPROPERTY()
+	float Scale = 1.f;
 
 	FReplayProjectileState() = default;
 
@@ -264,15 +285,339 @@ struct REPLAYMODULE_API FReplayWorkAreaState
 	UPROPERTY()
 	uint8 AreaType = 0;
 
+	/**
+	 * Baufortschritt 0..255, so wie ihn das dynamische Material des Bauplatzes zeigt.
+	 *
+	 * Ein Bauplatz materialisiert sein Gebaeude ueber einen Materialparameter, nicht ueber Meshes.
+	 * Der Stellvertreter uebernahm bisher nur das Ausgangsmaterial, also stand im Replay jeder
+	 * Bauplatz auf demselben Stand - meistens auf null.
+	 */
+	UPROPERTY()
+	uint8 BuildProgress = 0;
+
+	/**
+	 * Bit 0: die dynamische Materialinstanz war zu diesem Zeitpunkt AKTIV.
+	 *
+	 * Ohne diese Unterscheidung waere BuildProgress = 0 zweideutig: es hiesse sowohl "der Bau hat
+	 * gerade erst begonnen" als auch "hier wird gar nicht gebaut". Der Unterschied ist gross - das
+	 * Spiel legt die Materialinstanz erst beim Baubeginn an (AWorkArea::EnableMID) und setzt
+	 * "Materialize Amount" dabei auf 0, also auf NICHT materialisiert. Wer diesen Wert einem
+	 * Rohstoffvorkommen aufzwingt, laesst es verschwinden.
+	 */
+	UPROPERTY()
+	uint8 Flags = 0;
+
+	static constexpr uint8 FlagMIDAktiv = 1 << 0;
+
 	FReplayWorkAreaState() = default;
+
+	bool IsMIDAktiv() const { return (Flags & FlagMIDAktiv) != 0; }
+	void SetMIDAktiv(bool bAktiv)
+	{
+		Flags = bAktiv ? (Flags | FlagMIDAktiv) : (Flags & ~FlagMIDAktiv);
+	}
 
 	float GetYawDegrees() const { return static_cast<float>(YawCentiDegrees) * 0.01f; }
 	float GetScale() const { return static_cast<float>(ScalePercent) * 0.01f; }
+	float GetBuildProgress() const { return static_cast<float>(BuildProgress) / 255.f; }
+	void SetBuildProgress(float Value)
+	{
+		BuildProgress = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(Value * 255.f), 0, 255));
+	}
 	void SetYawDegrees(float Yaw);
 	void SetScale(float Scale);
 };
 
+/**
+ * One world prop in one frame - Kulisse, die sich waehrend der Partie bewegt oder waechst.
+ *
+ * Gedacht fuer Aktoren, die weder Einheit noch Bauplatz noch Geschoss sind und die das Replay
+ * trotzdem zeigen muss: die steigende Lava in Level_7_Volcano_L2 ist der Anlassfall. Ohne diesen
+ * Kanal laeuft bei der Wiedergabe der LEBENDE Aktor weiter - auf seiner eigenen Uhr, die mit der
+ * Aufnahme nichts zu tun hat. Das Replay zeigte dann einen Lavastand, der zum gezeigten Moment
+ * nicht passt.
+ *
+ * Welche Klassen aufgezeichnet werden, steht in UReplayModuleSettings::RecordedPropClasses. Das
+ * Modul kennt die Klassen also nur ueber die Konfiguration und bleibt frei von Projektabhaengigkeiten.
+ *
+ * Anders als FReplayWorkAreaState mit NICHT-uniformer Skalierung: eine Lavaflaeche ist eine breite
+ * duenne Ebene, deren Achsen sich unabhaengig aendern koennen.
+ */
+USTRUCT()
+struct REPLAYMODULE_API FReplayPropState
+{
+	GENERATED_BODY()
+
+	/** Stabil ueber die Frames, damit der Stellvertreter mitwandert statt neu zu entstehen. */
+	UPROPERTY()
+	uint32 PropId = 0;
+
+	/** Index in FReplayRecording::ClassTable, geteilt mit Einheiten, Geschossen und Bauplaetzen. */
+	UPROPERTY()
+	uint16 ClassIndex = 0;
+
+	/** Volle Genauigkeit - die Lava steigt in Zentimetern je Sekunde, Quantisierung wuerde stufen. */
+	UPROPERTY()
+	FVector3f Location = FVector3f::ZeroVector;
+
+	UPROPERTY()
+	int16 YawCentiDegrees = 0;
+
+	UPROPERTY()
+	FVector3f Scale = FVector3f::OneVector;
+
+	/**
+	 * Skalierung der GEZEICHNETEN Instanz, falls die Kulisse ueber eine ISM zeichnet.
+	 *
+	 * Die Aktorskalierung allein reicht nicht. Die Energiewand steht mit Skalierung 1 zwischen ihren
+	 * beiden Tuermen; ihre Laenge steckt in der Instanz INNERHALB der ISM - dort faehrt sie beim
+	 * Aufbau ueber die Y-Achse auf den Abstand der Tuerme hoch. Aufgezeichnet wurde bisher nur die
+	 * Aktorskalierung, also stand die Wand im Replay in ihrer nativen Laenge da und reichte nicht
+	 * von Turm zu Turm.
+	 *
+	 * Ein Wert je Kulissenstueck, nicht je Komponente: die drei Teile einer Wand (zwei Stangen und
+	 * das Schild) tragen bauartbedingt dieselbe Streckung. Kulisse ohne ISM - die steigende Lava -
+	 * behaelt Eins und bleibt unberuehrt.
+	 */
+	UPROPERTY()
+	FVector3f InstanceScale = FVector3f::OneVector;
+
+	/**
+	 * Radius der Flaechen-Decals dieses Kulissenstuecks in Unreal-Einheiten, 0 = keine.
+	 *
+	 * Der Creep der Xeno ist kein Mesh: eine UAreaDecalComponent schreibt ihn in eine Runtime
+	 * Virtual Texture, und ihr Radius waechst waehrend der Partie. Aktorskalierung und
+	 * Instanzskalierung tragen davon nichts - ohne diesen Wert stuenden alle Creep-Flaechen der
+	 * Wiedergabe auf ihrem Startradius.
+	 *
+	 * Ein Wert je Kulissenstueck, nicht je Komponente: eine Flaeche hat genau ein Decal.
+	 */
+	UPROPERTY()
+	float DecalRadius = 0.f;
+
+	FReplayPropState() = default;
+
+	float GetYawDegrees() const { return static_cast<float>(YawCentiDegrees) * 0.01f; }
+	void SetYawDegrees(float Yaw);
+};
+
+/** Art eines aufgezeichneten Effekts. */
+UENUM()
+enum class EReplayEffectKind : uint8
+{
+	Niagara,
+	Sound
+};
+
+/**
+ * Ein Stuetzpunkt der Bahn eines bewegten Effekts.
+ *
+ * Aufgezeichnet wird NICHT in festem Takt, sondern nur, wenn sich der Effekt seit dem letzten
+ * Stuetzpunkt sichtbar bewegt hat. Ein ortsfester Effekt - der Normalfall - bekommt damit gar
+ * keine Bahn und kostet nichts.
+ */
+USTRUCT()
+struct REPLAYMODULE_API FReplayEffectSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	float TimeSeconds = 0.f;
+
+	UPROPERTY()
+	FVector3f Location = FVector3f::ZeroVector;
+};
+
+/**
+ * Ein Effekt, der im Spiel gestartet wurde - VFX oder Klang.
+ *
+ * Als flache Ereignisliste ueber die ganze Aufnahme statt je Bild: ein Effekt ist ein ZEITPUNKT,
+ * kein Zustand. Er in ein Bild zu legen wuerde ihn beim Spulen entweder verschlucken oder doppelt
+ * ausloesen, je nachdem wie die Bildgrenze faellt.
+ *
+ * Aufgezeichnet wird ueber einen eigenen, schnellen Abtaster (UReplayModuleSettings::EffectPollHz),
+ * nicht im Bildtakt: der liegt bei einer Sekunde, und ein Einschlag dauert Bruchteile davon.
+ */
+USTRUCT()
+struct REPLAYMODULE_API FReplayEffectEvent
+{
+	GENERATED_BODY()
+
+	/** Sekunden seit Aufnahmebeginn, dieselbe Zeitachse wie FReplayFrame::TimeSeconds. */
+	UPROPERTY()
+	float TimeSeconds = 0.f;
+
+	/** Index in FReplayRecording::EffectAssetTable. */
+	UPROPERTY()
+	uint16 AssetIndex = 0;
+
+	UPROPERTY()
+	FVector3f Location = FVector3f::ZeroVector;
+
+	UPROPERTY()
+	int16 YawCentiDegrees = 0;
+
+	/** Niagara: gleichmaessige Skalierung. Sound: Lautstaerke. */
+	UPROPERTY()
+	float Scale = 1.f;
+
+	UPROPERTY()
+	EReplayEffectKind Kind = EReplayEffectKind::Niagara;
+
+	/**
+	 * Sekunde, in der der Effekt im Spiel verschwand. Negativ heisst "kein Ende aufgezeichnet",
+	 * also entweder ein Einzelschuss oder ein Dauereffekt, der bis zum Aufnahmeende brannte.
+	 *
+	 * Ohne dieses Feld war ein Effekt ein reiner ZEITPUNKT. Fuer einen Einschlag stimmt das, fuer
+	 * ein brennendes Gebaeude nicht: die Schleife lief in der Wiedergabe ewig weiter, auch wenn das
+	 * Feuer im Spiel laengst geloescht war.
+	 */
+	UPROPERTY()
+	float EndTimeSeconds = -1.f;
+
+	/**
+	 * Dauereffekt statt Einzelschuss - die Komponente hat mindestens einen weiteren Abtastschritt
+	 * ueberlebt.
+	 *
+	 * Das ist die einzige Unterscheidung, die OHNE Projektwissen auskommt: eine Explosion ist nach
+	 * Bruchteilen einer Sekunde durch, ein Brand nicht. Nur Dauereffekte werden bei der Wiedergabe
+	 * festgehalten und beim Spulen wieder eingesammelt; Einzelschuesse bleiben Feuer-und-vergiss.
+	 */
+	UPROPERTY()
+	bool bPersistent = false;
+
+	/**
+	 * Die Bahn eines BEWEGTEN Effekts, leer bei ortsfesten.
+	 *
+	 * `Location` allein ist der Ort zum Zeitpunkt des Entstehens. Fuer einen Einschlag genuegt das,
+	 * fuer den Schweif eines fliegenden Geschosses nicht: der stand in der Wiedergabe still, waehrend
+	 * das Geschoss weiterflog. Dasselbe beim Effekt eines Wegpunkts, der im Spiel versetzt wurde.
+	 *
+	 * Stuetzpunkte entstehen nur bei sichtbarer Bewegung (siehe
+	 * UReplayModuleSettings::EffectTrackMinDistance), die Wiedergabe blendet dazwischen linear.
+	 */
+	UPROPERTY()
+	TArray<FReplayEffectSample> Track;
+
+	FReplayEffectEvent() = default;
+
+	float GetYawDegrees() const { return static_cast<float>(YawCentiDegrees) * 0.01f; }
+	void SetYawDegrees(float Yaw);
+
+	/**
+	 * Der Ort dieses Effekts zum Zeitpunkt Zeit.
+	 *
+	 * Ohne Bahn immer `Location`. Mit Bahn linear zwischen den Stuetzpunkten, davor von `Location`
+	 * zum ersten und danach der letzte.
+	 */
+	FVector OrtBei(float Zeit) const;
+
+	/** Laeuft dieser Effekt zum Zeitpunkt Zeit? Nur fuer Dauereffekte sinnvoll. */
+	bool LaeuftBei(float Zeit) const
+	{
+		return Zeit >= TimeSeconds && (EndTimeSeconds < 0.f || Zeit < EndTimeSeconds);
+	}
+};
+
 /** One recorded moment. */
+/**
+ * Der Versatz EINER gezeichneten Instanz gegenueber ihrer Ruhelage.
+ *
+ * Das Spiel animiert Einheiten nicht nur ueber Vertexanimation: der UMassUnitVisualTweenProcessor
+ * schreibt Drehungen, Verschiebungen, Pulsieren und die ganze Drohnensimulation in
+ * FMassUnitVisualInstance::CurrentRelativeTransform, und gezeichnet wird
+ * CurrentRelativeTransform * BaseTransform. Diese Logik im Replay nachzubauen hiesse, mehrere
+ * hundert Zeilen zu verdoppeln, die danach auseinanderlaufen - aufgezeichnet wird deshalb das
+ * ERGEBNIS.
+ *
+ * Nur Instanzen, die von ihrer Ruhelage (BaseOffset) abweichen, landen hier. Eine Einheit ohne
+ * Tween kostet damit nichts.
+ */
+USTRUCT()
+struct REPLAYMODULE_API FReplayVisualOffset
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	uint32 ActorId = 0;
+
+	/** Welche Instanz der Einheit - 0 ist die Haupt-ISM. */
+	UPROPERTY()
+	uint8 InstanceIndex = 0;
+
+	UPROPERTY()
+	FVector3f Location = FVector3f::ZeroVector;
+
+	UPROPERTY()
+	FQuat4f Rotation = FQuat4f::Identity;
+
+	UPROPERTY()
+	FVector3f Scale = FVector3f(1.f, 1.f, 1.f);
+
+	FTransform AlsTransform() const
+	{
+		return FTransform(FQuat(Rotation), FVector(Location), FVector(Scale));
+	}
+};
+
+/**
+ * Eine Strasse oder Pipeline der Logistik, so wie sie lag.
+ *
+ * Eine Strasse aendert sich nie - wird ihr Verlauf neu berechnet, legt das Spiel eine neue. Darum
+ * steht jede genau einmal in FReplayRecording::Roads, und die Bilder tragen nur die Indizes der
+ * Strassen, die gerade liegen. Ein paar Ganzzahlen je Bild statt der ganzen Linien.
+ */
+USTRUCT()
+struct REPLAYMODULE_API FReplayRoadShape
+{
+	GENERATED_BODY()
+
+	/** Die Strassenklasse (Strasse, Xeno-Pipeline), damit sie mit ihrem eigenen Aussehen nachgebaut wird. */
+	UPROPERTY()
+	FSoftClassPath RoadClass;
+
+	UPROPERTY()
+	int32 TeamId = 0;
+
+	/** Versorgungsstrasse zu einem Konverter - eigenes Material. */
+	UPROPERTY()
+	bool bSupplyRoad = false;
+
+	/** false: es gibt nur die Luftlinie, keine befahrbare Spur. */
+	UPROPERTY()
+	bool bHasGroundLane = false;
+
+	UPROPERTY()
+	float AirHeight = 0.f;
+
+	/** Der Verlauf am Boden, Quellende zuerst. */
+	UPROPERTY()
+	TArray<FVector3f> Points;
+
+	/**
+	 * Die Gebaeude an den Enden: Mitte und Radius (ULogisticsSubsystem::GetBaseRadius). Im Spiel fuehrt die
+	 * Strasse von der Spur bis zur Gebaeudekante und unter dem Gebaeude bis zur Mitte (die Pipeline bis zur
+	 * Mitte) - erst dort laeuft sie aus, und erst dort ueberlappen die Strassen eines Gebaeudes und
+	 * verschmelzen. Der Nachbau hat keine Gebaeude, darum stehen sie hier. Radius < 0 = kein Gebaeude
+	 * (oder eine Aufnahme von vor diesem Feld).
+	 */
+	UPROPERTY()
+	FVector3f SourceCentre = FVector3f::ZeroVector;
+
+	UPROPERTY()
+	float SourceRadius = -1.f;
+
+	UPROPERTY()
+	FVector3f SinkCentre = FVector3f::ZeroVector;
+
+	UPROPERTY()
+	float SinkRadius = -1.f;
+
+	/** ALogisticsRoad::RoadOrderTime im Spiel: wo zwei Strassen verschmelzen, bleibt die aeltere. < 0 = unbekannt. */
+	UPROPERTY()
+	double OrderTime = -1.0;
+};
+
 USTRUCT()
 struct REPLAYMODULE_API FReplayFrame
 {
@@ -297,8 +642,33 @@ struct REPLAYMODULE_API FReplayFrame
 	UPROPERTY()
 	TArray<FReplayWorkAreaState> WorkAreas;
 
+	/** Bewegte Kulisse (steigende Lava und dergleichen), siehe FReplayPropState. */
+	UPROPERTY()
+	TArray<FReplayPropState> Props;
+
 	UPROPERTY()
 	FReplayViewportQuad Viewport;
+
+	/**
+	 * Ressourcenstand des aufzeichnenden Spielers zu diesem Zeitpunkt, ein Wert je EResourceType.
+	 *
+	 * Damit im Replay der Stand von damals steht und nicht der von jetzt. Leer bei Aufnahmen aus
+	 * der Zeit vor dieser Erweiterung und in Projekten ohne Ressourcen - der Wiedergabe faellt
+	 * dann schlicht nichts ein, was sie setzen koennte, und der laufende Stand bleibt stehen.
+	 */
+	UPROPERTY()
+	TArray<float> TeamResources;
+
+	/**
+	 * Instanzen, die zu diesem Zeitpunkt von ihrer Ruhelage abwichen (Tweens, Drohnenflug,
+	 * Pulsieren). Leer, solange sich nichts bewegt.
+	 */
+	UPROPERTY()
+	TArray<FReplayVisualOffset> VisualOffsets;
+
+	/** Indizes in FReplayRecording::Roads: die Strassen und Pipelines, die in diesem Moment lagen. */
+	UPROPERTY()
+	TArray<int32> Roads;
 };
 
 /**
@@ -347,13 +717,148 @@ struct REPLAYMODULE_API FReplayStyle
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Replay|Style")
 	TArray<FColor> Palette;
 
+	/**
+	 * Eine Farbe je Team, benutzt wenn UReplayModuleSettings::bColorDotsByTeam an ist.
+	 *
+	 * Die Kategoriefarben unterscheiden nur eigen, verbuendet und feindlich - bei drei Gegnern sind
+	 * die alle gleich rot und man sieht auf der Minimap nicht, wer da kaempft.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Replay|Style")
+	TArray<FColor> TeamPalette;
+
 	FReplayStyle();
 
 	/** Palette lookup that never goes out of range. */
 	FColor GetColor(uint8 ColorIndex) const;
 
+	/**
+	 * Farbindex fuer ein Team.
+	 *
+	 * Die Teamfarben liegen HINTER den Kategorien in derselben Palette, damit FReplayDot mit seinem
+	 * einen uint8 auskommt und 8 Byte gross bleibt - eine Aufnahme haelt Hunderttausende davon.
+	 */
+	uint8 GetTeamColorIndex(int32 TeamId) const;
+
 	/** Fog color with FogOpacity folded into its alpha. */
 	FColor GetEffectiveFogColor() const;
+};
+
+/**
+ * Das sichtbare Geruest einer aufgezeichneten Klasse.
+ *
+ * Namen statt Zeigern: eine Aufnahme wird in einen Spielstand geschrieben und darf nichts am Leben
+ * halten. Beim Nachbauen werden die Namen gegen die Komponentenvorlagen der Klasse aufgeloest.
+ */
+/**
+ * Aussehen einer getragenen Ressource, wie UResourceVisualManager::AssignResource es aufgeloest hat:
+ * Mesh und Material der Pool-ISM, dazu Versatz, Groesse und Drehung am Traeger. Gesetzt wird sie wie
+ * im UMassResourcePlacementProcessor - am "ResourceSocket" des Skelettmeshes, sonst an der Einheit.
+ */
+USTRUCT()
+struct REPLAYMODULE_API FReplayCarryVisual
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FSoftObjectPath Mesh;
+
+	UPROPERTY()
+	FSoftObjectPath Material;
+
+	UPROPERTY()
+	FVector3f Offset = FVector3f::ZeroVector;
+
+	UPROPERTY()
+	FVector3f Scale = FVector3f::OneVector;
+
+	UPROPERTY()
+	FRotator3f Rotation = FRotator3f::ZeroRotator;
+
+	bool operator==(const FReplayCarryVisual& Other) const
+	{
+		return Mesh == Other.Mesh && Material == Other.Material && Offset.Equals(Other.Offset, 0.01f)
+			&& Scale.Equals(Other.Scale, 0.001f) && Rotation.Equals(Other.Rotation, 0.01f);
+	}
+};
+
+/**
+ * Die Werte der Einheitenkarte einer Einheit ab TimeSeconds - Schaden, Ruestung, Reichweite und so
+ * weiter. Ein Klick auf einen Stellvertreter zeigt sie wie im Spiel. Aufgezeichnet nur, wenn sich
+ * etwas geaendert hat (Upgrade, Stufe, Buff), nicht jedes Bild; die Lebenspunkte selbst stehen
+ * ohnehin im Bild (HealthPercent) und loesen keinen neuen Eintrag aus.
+ */
+USTRUCT()
+struct REPLAYMODULE_API FReplayUnitStats
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	float TimeSeconds = 0.f;
+
+	UPROPERTY()
+	uint32 ActorId = 0;
+
+	UPROPERTY()
+	float MaxHealth = 0.f;
+	UPROPERTY()
+	float Shield = 0.f;
+	UPROPERTY()
+	float MaxShield = 0.f;
+	UPROPERTY()
+	float AttackDamage = 0.f;
+	UPROPERTY()
+	float AttackInterval = 0.f;
+	UPROPERTY()
+	float Range = 0.f;
+	/** Unter 0: die Einheit kann sich nicht bewegen. */
+	UPROPERTY()
+	float RunSpeed = -1.f;
+	UPROPERTY()
+	float Armor = 0.f;
+	UPROPERTY()
+	float MagicResistance = 0.f;
+	UPROPERTY()
+	float Stamina = 0.f;
+	UPROPERTY()
+	float AttackPower = 0.f;
+	UPROPERTY()
+	float Willpower = 0.f;
+	UPROPERTY()
+	float Haste = 0.f;
+	UPROPERTY()
+	float HealthRegeneration = 0.f;
+
+	/** Automatic abilities of the unit at that time (icons on the replay card). Older recordings: empty. */
+	UPROPERTY()
+	TArray<FSoftClassPath> AutoAbilities;
+
+	/** Gleich bis auf die Zeit. Der Schild zaehlt erst ab einem Viertel seines Maximums - er schwankt im Kampf staendig. */
+	bool GleicheWerte(const FReplayUnitStats& O) const
+	{
+		const float SchildSchwelle = FMath::Max(1.f, MaxShield * 0.25f);
+		return FMath::IsNearlyEqual(MaxHealth, O.MaxHealth, 0.05f) && FMath::IsNearlyEqual(Shield, O.Shield, SchildSchwelle)
+			&& FMath::IsNearlyEqual(MaxShield, O.MaxShield, 0.05f) && FMath::IsNearlyEqual(AttackDamage, O.AttackDamage, 0.05f)
+			&& FMath::IsNearlyEqual(AttackInterval, O.AttackInterval, 0.005f) && FMath::IsNearlyEqual(Range, O.Range, 0.5f)
+			&& FMath::IsNearlyEqual(RunSpeed, O.RunSpeed, 0.5f) && FMath::IsNearlyEqual(Armor, O.Armor, 0.05f)
+			&& FMath::IsNearlyEqual(MagicResistance, O.MagicResistance, 0.05f) && FMath::IsNearlyEqual(Stamina, O.Stamina, 0.05f)
+			&& FMath::IsNearlyEqual(AttackPower, O.AttackPower, 0.05f) && FMath::IsNearlyEqual(Willpower, O.Willpower, 0.05f)
+			&& FMath::IsNearlyEqual(Haste, O.Haste, 0.05f) && FMath::IsNearlyEqual(HealthRegeneration, O.HealthRegeneration, 0.05f)
+			&& AutoAbilities == O.AutoAbilities;
+	}
+};
+
+USTRUCT()
+struct REPLAYMODULE_API FReplayClassVisual
+{
+	GENERATED_BODY()
+
+	/** Namen der Meshkomponenten, die auf der lebenden Instanz gezeichnet wurden. */
+	UPROPERTY()
+	TArray<FName> VisibleComponents;
+
+	/** False, solange noch keine lebende Instanz dieser Klasse gesehen wurde. */
+	UPROPERTY()
+	bool bCaptured = false;
 };
 
 /** Blueprint-facing summary of a recording; the frame data itself is far too large to copy around. */
@@ -425,6 +930,15 @@ struct REPLAYMODULE_API FReplayRecording
 	UPROPERTY()
 	FReplayStyle Style;
 
+	/**
+	 * Vollstaendiger Paketpfad der Karte, z.B. /Game/RTSUnits/Level/....
+	 *
+	 * MapName daneben ist der kurze Anzeigename und traegt in PIE noch das UEDPIE-Praefix - zum
+	 * Nachladen der Karte taugt er deshalb nicht.
+	 */
+	UPROPERTY()
+	FString MapPackagePath;
+
 	UPROPERTY()
 	TArray<FReplayFrame> Frames;
 
@@ -453,11 +967,53 @@ struct REPLAYMODULE_API FReplayRecording
 	UPROPERTY()
 	TArray<FSoftClassPath> ClassTable;
 
+	/**
+	 * Zu jedem Eintrag in ClassTable: welche Meshkomponenten auf einer LEBENDEN Instanz dieser
+	 * Klasse tatsaechlich sichtbar waren.
+	 *
+	 * Ohne das muss die Wiedergabe raten, und Raten geht schief. Auf dem Klassenstandard sieht ein
+	 * Bauindikator (die Kugel des Reactors mit OverlapMaterial_Blue_Inst) genauso sichtbar aus wie
+	 * das Gebaeudemesh, und ein Sockelwuerfel genauso wie ein Geschuetzturm - ausgeblendet werden
+	 * die Hilfsteile erst zur Laufzeit vom Blueprint. Ein Bauplatz wiederum besteht aus ZWEI
+	 * sichtbaren Meshes (Kristall und Wasser), da ist jede Auswahl eines einzelnen falsch.
+	 *
+	 * Der Rekorder hat die lebende Instanz in der Hand und schreibt einmal je Klasse auf, was
+	 * gezeichnet wurde. Parallel zu ClassTable gefuehrt, also gleicher Index.
+	 */
+	UPROPERTY()
+	TArray<FReplayClassVisual> ClassVisuals;
+
+	/** Assets der aufgezeichneten Effekte - Niagara-Systeme und SoundBases gemischt. */
+	UPROPERTY()
+	TArray<FSoftObjectPath> EffectAssetTable;
+
+	/** Alle Effekte der Aufnahme, aufsteigend nach Zeit. */
+	UPROPERTY()
+	TArray<FReplayEffectEvent> Effects;
+
+	/** Jede Strasse und Pipeline der Partie einmal, siehe FReplayRoadShape und FReplayFrame::Roads. */
+	UPROPERTY()
+	TArray<FReplayRoadShape> Roads;
+
+	/** Getragene Ressourcen, siehe FReplayActorState::CarryIndex. */
+	UPROPERTY()
+	TArray<FReplayCarryVisual> CarryVisuals;
+
+	/** Werte der Einheitenkarten, zeitlich geordnet, je Einheit nur bei Aenderung. Aeltere Replays: leer. */
+	UPROPERTY()
+	TArray<FReplayUnitStats> UnitStats;
+
+	/** CarryIndex fuer dieses Aussehen (Index + 1), neu angehaengt wenn unbekannt; 0 wenn die Tabelle voll ist. */
+	uint8 FindOrAddCarryVisual(const FReplayCarryVisual& Visual);
+
 	/** True when at least one frame carries actor states, i.e. a viewport replay is possible. */
 	bool HasActorStates() const;
 
 	/** Index of the class in ClassTable, appending it when new. INDEX_NONE when the table is full. */
 	int32 FindOrAddClass(const FSoftClassPath& ClassPath);
+
+	/** Wie FindOrAddClass, fuer Effekt-Assets. */
+	int32 FindOrAddEffectAsset(const FSoftObjectPath& AssetPath);
 
 	/** A recording is usable once it has non-degenerate bounds and at least one frame. */
 	bool IsValid() const;
