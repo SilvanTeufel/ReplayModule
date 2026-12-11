@@ -52,6 +52,33 @@ TSharedPtr<const FReplayRecording, ESPMode::ThreadSafe> UReplayStorageSubsystem:
 
 void UReplayStorageSubsystem::SetRecording(TSharedPtr<FReplayRecording, ESPMode::ThreadSafe> InRecording)
 {
+	// Eine geladene Aufnahme, auf deren Karte wir gerade reisen, darf NICHT ueberschrieben werden.
+	//
+	// Gemessen am 09.09.2026 mit Replay.PlaySlot aus der Menuekarte heraus:
+	//   17:16:58  Recording started on 'Main_Menu'        <- der Rekorder lief im Menue laengst
+	//   17:17:01  Replay stored: 69 frames, 68.0s         <- die geladene Aufnahme
+	//   17:17:02  Replay stored: 3 frames, 2.0s           <- der Rekorder beendet sich beim Reisen
+	//                                                        und ersetzte sie durch 2 s Menue
+	//   17:17:17  Viewport playback started: 3 frames     <- abgespielt wurde das Menue
+	// Daher zeigte die Minimap die Menuekarte und die Wiedergabe war nach zwei Sekunden vorbei.
+	//
+	// Der vorhandene Riegel in TryBootstrap greift zu spaet: er verhindert nur, dass auf der
+	// ZIELKARTE neu angefangen wird - die Aufnahme aus der Ausgangskarte lief da schon.
+	if (bAutoPlayAfterTravel && HasReplay())
+	{
+		const FReplayInfo Alt = Recording->GetInfo();
+		UE_LOG(LogReplayModule, Warning,
+			TEXT("Aufnahme verworfen: es liegt eine geladene Aufnahme (%d Bilder, %.1f s) fuer die Wiedergabe bereit."),
+			Alt.FrameCount, Alt.DurationSeconds);
+		return;
+	}
+
+	// Frisch aufgezeichnet, nicht aus einer Datei - die lebende Minimap darf wieder einspringen.
+	bAusDateiGeladen = false;
+
+	// Eine neue Aufnahme ist noch nicht gespeichert.
+	GespeicherterSlot.Reset();
+
 	Recording = MoveTemp(InRecording);
 
 	if (HasReplay())
@@ -68,6 +95,7 @@ void UReplayStorageSubsystem::ClearReplay()
 {
 	Recording.Reset();
 	BackgroundTexture = nullptr;
+	GespeicherterSlot.Reset();
 }
 
 void UReplayStorageSubsystem::SetBackgroundTexture(UTexture2D* InTexture)
@@ -102,6 +130,7 @@ bool UReplayStorageSubsystem::SaveReplayToSlot(const FString& SlotName, int32 Us
 	if (bSaved)
 	{
 		RememberSlot(SlotName, UserIndex);
+		GespeicherterSlot = SlotName;
 	}
 
 	return bSaved;
@@ -120,6 +149,8 @@ bool UReplayStorageSubsystem::LoadReplayFromSlot(const FString& SlotName, int32 
 		return false;
 	}
 
+	bAusDateiGeladen = true;
+
 	if (SaveGame->SaveVersion != UReplaySaveGame::CurrentSaveVersion)
 	{
 		UE_LOG(LogReplayModule, Warning, TEXT("Replay slot '%s' was written by version %d, this build expects %d - ignoring it."),
@@ -135,6 +166,10 @@ bool UReplayStorageSubsystem::LoadReplayFromSlot(const FString& SlotName, int32 
 	// A loaded replay brings no live terrain texture with it; the markers still render on fog.
 	BackgroundTexture = nullptr;
 	SetRecording(MakeShared<FReplayRecording, ESPMode::ThreadSafe>(SaveGame->Recording));
+
+	// Ein geladenes Replay liegt bereits in einem Slot - es noch einmal zu speichern legte nur
+	// eine zweite Kopie an. SetRecording hat den Stand gerade zurueckgesetzt, also DANACH setzen.
+	GespeicherterSlot = SlotName;
 	return true;
 }
 

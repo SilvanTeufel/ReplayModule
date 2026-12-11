@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 using System;
 using System.IO;
@@ -17,7 +17,12 @@ public class ReplayModule : ModuleRules
 				"CoreUObject",
 				"Engine",
 				"UMG",
-				"DeveloperSettings"
+				"DeveloperSettings",
+
+				// Effekte im Replay: aufgezeichnet wird ueber UFXSystemComponent (Engine), fuer das
+				// erneute Ausloesen braucht es aber die konkrete Fabrik. Niagara ist ein
+				// Engine-Plugin und in jedem Projekt vorhanden, das ueberhaupt VFX benutzt.
+				"Niagara"
 			}
 			);
 

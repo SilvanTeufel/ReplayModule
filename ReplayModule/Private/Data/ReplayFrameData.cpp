@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #include "Data/ReplayFrameData.h"
 
@@ -22,6 +22,37 @@ FReplayStyle::FReplayStyle()
 	Palette[static_cast<int32>(EReplayMarkerCategory::EffectArea)]			= FColor(255, 180, 40, 255);
 	Palette[static_cast<int32>(EReplayMarkerCategory::PointOfInterest)]		= FColor(255, 255, 0, 255);
 	Palette[static_cast<int32>(EReplayMarkerCategory::Custom)]				= FColor(255, 255, 255, 255);
+
+	// Teamfarben, wie vom Nutzer vorgegeben: Gruen, Rot, Violett, Blau, Orange - danach noch drei,
+	// damit auch eine Partie mit acht Parteien auskommt, ohne dass zwei gleich aussehen.
+	TeamPalette = {
+		FColor(60, 220, 60, 255),      // 0 Gruen
+		FColor(230, 50, 50, 255),      // 1 Rot
+		FColor(170, 80, 220, 255),     // 2 Violett
+		FColor(60, 130, 240, 255),     // 3 Blau
+		FColor(250, 150, 40, 255),     // 4 Orange
+		FColor(60, 220, 220, 255),     // 5 Tuerkis
+		FColor(240, 230, 70, 255),     // 6 Gelb
+		FColor(240, 240, 240, 255),    // 7 Weiss
+	};
+
+	// Hinter die Kategorien haengen: GetTeamColorIndex zeigt genau dorthin.
+	Palette.Append(TeamPalette);
+}
+
+uint8 FReplayStyle::GetTeamColorIndex(int32 TeamId) const
+{
+	const int32 Basis = static_cast<int32>(EReplayMarkerCategory::Count);
+
+	// Ohne Teamfarben oder ohne Team auf die neutrale Kategorie zurueck - besser ein grauer Punkt
+	// als ein Griff ins Leere, der ueber GetColor als Weiss herauskaeme und wie Team 7 aussieht.
+	if (TeamPalette.Num() == 0 || TeamId < 0)
+	{
+		return static_cast<uint8>(EReplayMarkerCategory::NeutralUnit);
+	}
+
+	const int32 Index = Basis + (TeamId % TeamPalette.Num());
+	return static_cast<uint8>(FMath::Clamp(Index, 0, 255));
 }
 
 FColor FReplayStyle::GetColor(uint8 ColorIndex) const
@@ -104,6 +135,11 @@ int64 FReplayRecording::GetApproxMemoryBytes() const
 		Bytes += static_cast<int64>(Frame.Projectiles.Num()) * sizeof(FReplayProjectileState);
 		Bytes += static_cast<int64>(Frame.WorkAreas.Num()) * sizeof(FReplayWorkAreaState);
 		Bytes += static_cast<int64>(Frame.Viewport.Corners.Num()) * sizeof(FVector2f);
+		Bytes += static_cast<int64>(Frame.Roads.Num()) * sizeof(int32);
+	}
+	for (const FReplayRoadShape& Road : Roads)
+	{
+		Bytes += sizeof(FReplayRoadShape) + static_cast<int64>(Road.Points.Num()) * sizeof(FVector3f);
 	}
 
 	return Bytes;
@@ -160,6 +196,28 @@ void FReplayRecording::Reset()
 	Frames.Reset();
 	BackgroundPixels.Reset();
 	BackgroundSize = 0;
+	ClassTable.Reset();
+	ClassVisuals.Reset();
+	EffectAssetTable.Reset();
+	Effects.Reset();
+	Roads.Reset();
+	CarryVisuals.Reset();
+	UnitStats.Reset();
+}
+
+uint8 FReplayRecording::FindOrAddCarryVisual(const FReplayCarryVisual& Visual)
+{
+	const int32 Existing = CarryVisuals.IndexOfByKey(Visual);
+	if (Existing != INDEX_NONE)
+	{
+		return static_cast<uint8>(Existing + 1);
+	}
+	// CarryIndex ist uint8 mit 0 als "nichts" - mehr als 254 verschiedene Lasten gibt es nicht.
+	if (CarryVisuals.Num() >= MAX_uint8 - 1)
+	{
+		return 0;
+	}
+	return static_cast<uint8>(CarryVisuals.Add(Visual) + 1);
 }
 
 void FReplayActorState::SetYawDegrees(float Yaw)
@@ -204,7 +262,13 @@ int32 FReplayRecording::FindOrAddClass(const FSoftClassPath& ClassPath)
 		return INDEX_NONE;
 	}
 
-	return ClassTable.Add(ClassPath);
+	const int32 Index = ClassTable.Add(ClassPath);
+
+	// ClassVisuals wird ueber den Index gelesen, muss also immer gleich lang sein. Waechst es hier
+	// nicht mit, greift die Wiedergabe spaeter daneben oder findet gar nichts und faellt fuer JEDE
+	// Klasse auf das Raten zurueck.
+	ClassVisuals.SetNum(ClassTable.Num());
+	return Index;
 }
 
 void FReplayActorState::SetBlendPoints(float B1, float B2)
@@ -228,6 +292,41 @@ void FReplayWorkAreaState::SetYawDegrees(float Yaw)
 	YawCentiDegrees = static_cast<int16>(FMath::Clamp(FMath::RoundToInt(Wrapped * 100.f), -32768, 32767));
 }
 
+void FReplayEffectEvent::SetYawDegrees(float Yaw)
+{
+	const float Wrapped = FMath::UnwindDegrees(Yaw);
+	YawCentiDegrees = static_cast<int16>(FMath::Clamp(FMath::RoundToInt(Wrapped * 100.f), -32768, 32767));
+}
+
+int32 FReplayRecording::FindOrAddEffectAsset(const FSoftObjectPath& AssetPath)
+{
+	if (AssetPath.IsNull())
+	{
+		return INDEX_NONE;
+	}
+
+	const int32 Existing = EffectAssetTable.IndexOfByKey(AssetPath);
+	if (Existing != INDEX_NONE)
+	{
+		return Existing;
+	}
+
+	// AssetIndex ist uint16 - dieselbe Grenze und derselbe Grund wie bei FindOrAddClass: still
+	// ueberlaufen wuerde ab dem 65536. Asset den falschen Effekt abspielen.
+	if (EffectAssetTable.Num() >= MAX_uint16)
+	{
+		return INDEX_NONE;
+	}
+
+	return EffectAssetTable.Add(AssetPath);
+}
+
+void FReplayPropState::SetYawDegrees(float Yaw)
+{
+	const float Wrapped = FMath::UnwindDegrees(Yaw);
+	YawCentiDegrees = static_cast<int16>(FMath::Clamp(FMath::RoundToInt(Wrapped * 100.f), -32768, 32767));
+}
+
 void FReplayWorkAreaState::SetScale(float Scale)
 {
 	// 0..2.55 in one byte. A work area larger than that would be clamped, which is far better than
@@ -242,3 +341,48 @@ void FReplayActorState::SetSpeed(float Speed)
 	SpeedDeciUnits = static_cast<uint16>(FMath::Clamp(FMath::RoundToInt(Speed * 10.f), 0, 65535));
 }
 
+FVector FReplayEffectEvent::OrtBei(float Zeit) const
+{
+	if (Track.Num() == 0)
+	{
+		return FVector(Location);
+	}
+
+	// Vor dem ersten Stuetzpunkt: von der Entstehungslage dorthin blenden.
+	if (Zeit <= Track[0].TimeSeconds)
+	{
+		const float Spanne = Track[0].TimeSeconds - TimeSeconds;
+		if (Spanne <= KINDA_SMALL_NUMBER)
+		{
+			return FVector(Track[0].Location);
+		}
+
+		const float Anteil = FMath::Clamp((Zeit - TimeSeconds) / Spanne, 0.f, 1.f);
+		return FMath::Lerp(FVector(Location), FVector(Track[0].Location), Anteil);
+	}
+
+	// Nach dem letzten: dort stehen bleiben.
+	if (Zeit >= Track.Last().TimeSeconds)
+	{
+		return FVector(Track.Last().Location);
+	}
+
+	// Dazwischen suchen. Die Bahnen sind kurz (Geschosse) oder duenn besetzt (versetzte
+	// Wegpunkte); eine lineare Suche ist hier billiger als der Verwaltungsaufwand einer binaeren.
+	for (int32 i = 1; i < Track.Num(); ++i)
+	{
+		if (Zeit <= Track[i].TimeSeconds)
+		{
+			const float Spanne = Track[i].TimeSeconds - Track[i - 1].TimeSeconds;
+			if (Spanne <= KINDA_SMALL_NUMBER)
+			{
+				return FVector(Track[i].Location);
+			}
+
+			const float Anteil = (Zeit - Track[i - 1].TimeSeconds) / Spanne;
+			return FMath::Lerp(FVector(Track[i - 1].Location), FVector(Track[i].Location), Anteil);
+		}
+	}
+
+	return FVector(Track.Last().Location);
+}

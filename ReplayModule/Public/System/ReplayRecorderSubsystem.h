@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #pragma once
 
@@ -6,6 +6,8 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "Data/ReplayFrameData.h"
 #include "ReplayRecorderSubsystem.generated.h"
+
+class UFXSystemComponent;
 
 class UReplayMarkerComponent;
 class UTexture2D;
@@ -134,6 +136,41 @@ private:
 
 	void GatherViewport(FReplayViewportQuad& OutQuad) const;
 
+	/**
+	 * Sammelt die konfigurierte Kulisse ein (siehe UReplayModuleSettings::RecordedPropClasses).
+	 *
+	 * Bewusst hier und nicht in ReplayRTSIntegration: die Klassen kommen aus der Konfiguration, das
+	 * braucht keine einzige Projektabhaengigkeit.
+	 */
+	void GatherProps(TArray<FReplayPropState>& OutStates);
+
+	/**
+	 * Schreibt einmal je aufgezeichneter Klasse auf, welche Meshkomponenten auf einer LEBENDEN
+	 * Instanz gezeichnet wurden (FReplayRecording::ClassVisuals).
+	 *
+	 * Nur der Rekorder kann das: er hat die laufende Instanz vor sich. Auf dem Klassenstandard
+	 * sieht ein Bauindikator genauso sichtbar aus wie das Gebaeudemesh, weil das Ausblenden der
+	 * Hilfsteile im Blueprint zur Laufzeit passiert. Bricht sofort ab, sobald jede Klasse einmal
+	 * gesehen wurde - der Aktoriterator laeuft dann gar nicht erst an.
+	 */
+	void ErfasseKlassenAussehen();
+
+	/**
+	 * Wie viele Audiokomponenten als Schleife oder als zu lang verworfen wurden.
+	 *
+	 * Ohne diese Zahl ist "die Musik spielt nicht mehr doppelt" nicht von "es lief gar keine Musik"
+	 * zu unterscheiden.
+	 */
+	int32 UebersprungeneDauerklaenge = 0;
+
+	/**
+	 * Sucht neu entstandene VFX- und Klangkomponenten und schreibt sie als Ereignis in die Aufnahme.
+	 *
+	 * Laeuft auf einem EIGENEN, schnelleren Zeitgeber als die Bildaufnahme (EffectPollHz): der
+	 * Bildtakt liegt bei einer Sekunde, ein Einschlag dauert Bruchteile davon.
+	 */
+	void PollEffects();
+
 	/** Turns a world radius into a pixel radius at the recording's reference resolution. */
 	uint8 QuantizeRadius(float WorldRadius) const;
 
@@ -175,11 +212,63 @@ private:
 	 * a unit keeps its id across every frame it appears in.
 	 */
 	TMap<FObjectKey, uint32> ActorIdsByObject;
+
+	/** Zuletzt aufgezeichnete Kartenwerte je Einheit - neue nur bei einer Aenderung. */
+	TMap<uint32, FReplayUnitStats> LetzteKartenwerte;
 	uint32 NextActorId = 0;
 
 	/** Same mapping for work areas, counted separately so the two id spaces cannot collide. */
 	TMap<FObjectKey, uint32> WorkAreaIdsByObject;
 	uint32 NextWorkAreaId = 0;
+
+	/** Dasselbe fuer die bewegte Kulisse (FReplayPropState), wieder mit eigenem Zaehler. */
+	TMap<FObjectKey, uint32> PropIdsByObject;
+	uint32 NextPropId = 0;
+
+	/** Je lebender Strasse ihr Eintrag in FReplayRecording::Roads. */
+	TMap<FObjectKey, int32> RoadIndexByObject;
+
+	/**
+	 * Aufgeloeste Klassen aus UReplayModuleSettings::RecordedPropClasses.
+	 *
+	 * Einmal je Aufnahme aufgeloest statt je Bild: FSoftClassPath::TryLoadClass ist ein
+	 * Namenslookup, und bei einer Aufnahme im Sekundentakt ueber eine Viertelstunde waere das
+	 * tausendfach umsonst.
+	 */
+	TArray<TWeakObjectPtr<UClass>> ResolvedPropClasses;
+	bool bPropClassesResolved = false;
+
+	/** Zeitgeber des Effekt-Abtasters, unabhaengig vom Bildtakt. */
+	FTimerHandle EffectPollTimerHandle;
+
+	/** Zaehlt die Effektdurchgaenge, um die teure Allgemeinsuche zu drosseln. */
+	int32 EffektSuchZaehler = 0;
+
+	/**
+	 * Bereits erfasste Effektkomponenten.
+	 *
+	 * FObjectKey statt Zeiger, damit eine laengst zerstoerte Komponente den Eintrag nicht am Leben
+	 * haelt - und damit ein wiederverwendeter Objektindex nicht als "kenne ich schon" durchgeht.
+	 */
+	TSet<FObjectKey> BekannteEffekte;
+
+	/**
+	 * Effektkomponenten, die noch laufen, mit ihrem Platz in FReplayRecording::Effects.
+	 *
+	 * Erst dadurch bekommt ein Effekt ein ENDE. Bei jedem Abtastschritt wird geprueft, ob die
+	 * Komponente noch da und aktiv ist; verschwindet sie, wird die Endzeit in das Ereignis
+	 * nachgetragen. Ueberlebt sie einen weiteren Schritt, ist es ein Dauereffekt.
+	 *
+	 * Schwacher Zeiger als Schluessel, weil der Eintrag die Komponente nicht am Leben halten darf -
+	 * ihr Verschwinden ist ja gerade das Signal, auf das gewartet wird.
+	 */
+	TMap<TWeakObjectPtr<UFXSystemComponent>, int32> LaufendeEffekte;
+
+	/** Wie viele Effekte in dieser Aufnahme ein Ende bekommen haben - fuer den Abschlussbericht. */
+	int32 BeendeteEffekte = 0;
+
+	/** Wie viele davon als Dauereffekt erkannt wurden. */
+	int32 Dauereffekte = 0;
 
 	float RecordInterval = 1.f;
 	float RecordStartTime = 0.f;

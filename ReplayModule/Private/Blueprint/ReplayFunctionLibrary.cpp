@@ -216,6 +216,48 @@ bool UReplayFunctionLibrary::LoadReplayFromSlot(const UObject* WorldContextObjec
 	return Storage && Storage->LoadReplayFromSlot(SlotName, UserIndex);
 }
 
+bool UReplayFunctionLibrary::SaveReplayWithAutoName(const UObject* WorldContextObject, FString& OutSlotName,
+	int32 UserIndex)
+{
+	OutSlotName.Empty();
+
+	UReplayStorageSubsystem* Storage = UReplayStorageSubsystem::Get(WorldContextObject);
+	if (!Storage)
+	{
+		UE_LOG(LogReplayModule, Warning, TEXT("SaveReplayWithAutoName: kein Speicher-Subsystem."));
+		return false;
+	}
+
+	// Ohne Aufnahme gaebe es eine leere Datei mit gueltigem Namen - der Knopf haette gemeldet, es
+	// sei etwas gespeichert worden, und die Liste zeigte einen unbrauchbaren Eintrag.
+	if (!HasReplay(WorldContextObject))
+	{
+		UE_LOG(LogReplayModule, Warning, TEXT("SaveReplayWithAutoName: es liegt keine Aufnahme vor."));
+		return false;
+	}
+
+	FString Karte = TEXT("Replay");
+	if (const UWorld* World = GetWorldSafe(WorldContextObject))
+	{
+		Karte = World->GetMapName();
+		// Im PIE traegt der Kartenname ein Praefix wie "UEDPIE_0_" - das gehoert nicht in den Namen.
+		Karte.RemoveFromStart(World->StreamingLevelsPrefix);
+	}
+
+	OutSlotName = FString::Printf(TEXT("%s_%s"), *Karte,
+		*FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
+
+	const bool bGespeichert = Storage->SaveReplayToSlot(OutSlotName, UserIndex);
+	UE_LOG(LogReplayModule, Log, TEXT("SaveReplayWithAutoName: '%s' %s."),
+		*OutSlotName, bGespeichert ? TEXT("gespeichert") : TEXT("FEHLGESCHLAGEN"));
+
+	if (!bGespeichert)
+	{
+		OutSlotName.Empty();
+	}
+	return bGespeichert;
+}
+
 UReplayBrowserWidget* UReplayFunctionLibrary::OpenReplayBrowser(const UObject* WorldContextObject)
 {
 	UWorld* World = GetWorldSafe(WorldContextObject);

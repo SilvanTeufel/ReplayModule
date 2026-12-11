@@ -36,6 +36,22 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Replay")
 	bool HasReplay() const;
 
+	/**
+	 * Wurde die GERADE gehaltene Aufnahme schon in einen Slot geschrieben?
+	 *
+	 * Der Speicherstand gehoert hierher und nicht ins Widget, weil ihn ZWEI Knoepfe brauchen: der
+	 * auf dem Sieg-/Niederlagenschirm und der im Replayfenster. Merkte sich jeder fuer sich, dann
+	 * liesse sich nach "Aufgeben" -> "Replay speichern" -> "Replay ansehen" dasselbe Replay ein
+	 * zweites Mal speichern - genau das war gemeldet. Dieses Subsystem lebt an der GameInstance und
+	 * ueberlebt damit auch den Kartenwechsel dazwischen.
+	 */
+	UFUNCTION(BlueprintPure, Category = "Replay")
+	bool IsCurrentReplaySaved() const { return !GespeicherterSlot.IsEmpty(); }
+
+	/** Name des Slots, in dem die aktuelle Aufnahme liegt, oder leer. */
+	UFUNCTION(BlueprintPure, Category = "Replay")
+	const FString& GetSavedSlotName() const { return GespeicherterSlot; }
+
 	UFUNCTION(BlueprintPure, Category = "Replay")
 	FReplayInfo GetReplayInfo() const;
 
@@ -47,6 +63,30 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Replay")
 	void ClearReplay();
+
+	/**
+	 * Merker: nach dem naechsten Kartenwechsel die Wiedergabe von selbst starten.
+	 *
+	 * Liegt hier und nicht in der Wiedergabe, weil dieses Subsystem am GameInstance haengt und
+	 * damit den Kartenwechsel ueberlebt - ein Weltsubsystem wird dabei neu angelegt und wuesste
+	 * nichts mehr davon.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Replay")
+	bool bAutoPlayAfterTravel = false;
+
+	/**
+	 * Kam die aktuelle Aufnahme aus einer Datei (statt aus der eben gespielten Partie)?
+	 *
+	 * Entscheidet, ob die LEBENDE Minimap-Textur als Gelaende einspringen darf. Bei einer eben
+	 * gespielten Partie ist sie richtig - sie zeigt dieselbe Karte. Bei einer geladenen Aufnahme ist
+	 * sie falsch: geladen wird aus dem Menue, die lebende Textur zeigt also die MENUEKARTE. Genau das
+	 * hat der Nutzer am 09.09.2026 gemeldet.
+	 */
+	UPROPERTY(BlueprintReadOnly, Category = "Replay")
+	bool bAusDateiGeladen = false;
+
+	/** Slotname der aktuellen Aufnahme, sobald sie gespeichert wurde. Leer heisst ungespeichert. */
+	FString GespeicherterSlot;
 
 	/**
 	 * Terrain layer drawn underneath the markers. With RTSUnitTemplate this points straight at the

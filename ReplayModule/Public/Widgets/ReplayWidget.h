@@ -142,9 +142,19 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Replay")
 	void CloseReplay();
 
+	/** Schaltet das Spielmenue um, ohne das Replay zu beenden. */
+	UFUNCTION(BlueprintCallable, Category = "Replay")
+	void ToggleGameMenu();
+
 	/** Saves the loaded recording under a generated slot name. Returns the name, empty on failure. */
 	UFUNCTION(BlueprintCallable, Category = "Replay")
 	FString SaveReplay();
+
+	/** Graut den Save-Knopf aus und setzt dabei den Disabled-Brush, sonst wird er unsichtbar. */
+	void SperreSaveKnopf();
+
+	/** Sperrt den Save-Knopf beim Aufbau, wenn diese Aufnahme schon in einem Slot liegt. */
+	void PruefeSchonGespeichert();
 
 	/** Hook for a Blueprint subclass that wants to refresh its own labels. */
 	UFUNCTION(BlueprintImplementableEvent, Category = "Replay")
@@ -162,8 +172,27 @@ protected:
 	virtual void NativeDestruct() override;
 	virtual void NativeTick(const FGeometry& MyGeometry, float InDeltaTime) override;
 
+	/**
+	 * Klick auf die Minimap setzt die Kamera an die getroffene Weltposition.
+	 *
+	 * Auf einer grossen Karte ist ein 3D-Replay sonst kaum zu bedienen: man sieht auf der Minimap,
+	 * wo etwas passiert, und muesste von Hand hinfahren.
+	 */
+	virtual FReply NativeOnMouseButtonDown(const FGeometry& InGeometry, const FPointerEvent& InMouseEvent) override;
+
 	/** Builds a usable layout when no Blueprint subclass provided one. */
 	void BuildFallbackLayout();
+
+	/**
+	 * Legt Knopfmaterial und Schrift des Projekts auf die Bedienleiste.
+	 *
+	 * Dieselbe Quelle wie im Replay-Browser (UReplayModuleSettings), damit beide Fenster gleich
+	 * aussehen. Weiche Verweise: sind sie leer, bleibt der Slate-Standard - das Plugin laeuft auch
+	 * ohne Projektinhalte.
+	 */
+	void WendeKnopfstilAn(class UButton* Knopf) const;
+
+	void WendeTextstilAn(class UTextBlock* Text) const;
 
 	UFUNCTION()
 	void HandlePlayPauseClicked();
@@ -173,6 +202,9 @@ protected:
 
 	UFUNCTION()
 	void HandleCloseClicked();
+
+	UFUNCTION()
+	void HandleMenuClicked();
 
 	UFUNCTION()
 	void HandleSaveClicked();
@@ -230,6 +262,13 @@ protected:
 	UPROPERTY(BlueprintReadOnly, meta = (BindWidgetOptional), Category = "Replay|Widgets")
 	TObjectPtr<UButton> CloseButton = nullptr;
 
+	/** Blendet das Spielmenue wieder ein - ohne ihn kaeme der Zuschauer aus dem Spiel nicht heraus. */
+	UPROPERTY(BlueprintReadOnly, meta = (BindWidgetOptional), Category = "Replay|Widgets")
+	TObjectPtr<UButton> MenuButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, meta = (BindWidgetOptional), Category = "Replay|Widgets")
+	TObjectPtr<UTextBlock> MenuText = nullptr;
+
 	/** Writes the current recording to a new slot so it survives the session. */
 	UPROPERTY(BlueprintReadOnly, Category = "Replay|Widgets", meta = (BindWidgetOptional, AllowPrivateAccess = "true"))
 	TObjectPtr<UButton> SaveButton = nullptr;
@@ -266,6 +305,38 @@ private:
 	/** The box the map picture sits in, kept so the overlay layout can shrink it. */
 	UPROPERTY()
 	TObjectPtr<USizeBox> MapSizeBox = nullptr;
+
+	/**
+	 * Leinwand mit den beiden getrennten Rahmen, falls die Blaupause sie mitbringt.
+	 *
+	 * Nur damit lassen sich Karte und Bedienleiste an VERSCHIEDENEN Bildschirmecken verankern: ein
+	 * Widget im Viewport hat genau einen Anker, also muss es den Bildschirm fuellen und die
+	 * Platzierung innen erledigen. Fehlt die Leinwand (aelteres Widget, C++-Ersatzlayout), bleibt
+	 * es beim gemeinsamen Kasten in der Ecke.
+	 */
+	UPROPERTY(meta = (BindWidgetOptional))
+	TObjectPtr<class UCanvasPanel> OverlayCanvas = nullptr;
+
+	UPROPERTY(meta = (BindWidgetOptional))
+	TObjectPtr<class UBorder> MapFrame = nullptr;
+
+	UPROPERTY(meta = (BindWidgetOptional))
+	TObjectPtr<class UBorder> ControlFrame = nullptr;
+
+	/**
+	 * Nach dem naechsten Zeichnen einmal melden, WO die beiden Rahmen tatsaechlich liegen.
+	 *
+	 * Ankerwerte im Log beweisen nichts: sie waren schon richtig, als beide Rahmen noch
+	 * beieinander sassen - der Wurzelrahmen zentrierte seinen Inhalt, die Leinwand bekam also gar
+	 * keine Bildschirmflaeche zum Verankern. Erst die gezeichnete Geometrie sagt es.
+	 */
+	bool bLageMelden = false;
+
+	/** Setzt die Fenstergroesse auf die Bildschirmgroesse, damit die Leinwand Flaeche hat. */
+	void AktualisiereVollbildgroesse();
+
+	/** Zuletzt gesetzte Vollbildgroesse - nur bei Aenderung neu setzen. */
+	FVector2D LetzteVollbildgroesse = FVector2D::ZeroVector;
 
 	/** Set while the slider writes into us, so its own callback is not mistaken for a user seek. */
 	bool bUpdatingSlider = false;
