@@ -68,4 +68,18 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Replay|Persistence", meta = (WorldContext = "WorldContextObject"))
 	static bool LoadReplayFromSlot(const UObject* WorldContextObject, const FString& SlotName, int32 UserIndex = 0);
+
+	/**
+	 * Speichert die laufende Aufnahme unter einem selbst gebildeten Namen und gibt ihn zurueck.
+	 *
+	 * Fuer Knoepfe wie "Save Replay" im Endbildschirm: dort gibt es niemanden, der einen Namen
+	 * eintippen koennte, und zwei Partien duerfen sich nicht gegenseitig ueberschreiben. Der Name
+	 * setzt sich aus Karte und Zeitstempel zusammen, ist also von selbst eindeutig und in der
+	 * Replay-Liste lesbar.
+	 *
+	 * @param OutSlotName  Der vergebene Name - auch im Fehlerfall gesetzt, dann leer.
+	 * @return true, wenn geschrieben wurde.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Replay|Persistence", meta = (WorldContext = "WorldContextObject"))
+	static bool SaveReplayWithAutoName(const UObject* WorldContextObject, FString& OutSlotName, int32 UserIndex = 0);
 };

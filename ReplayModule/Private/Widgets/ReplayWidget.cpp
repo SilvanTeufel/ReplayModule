@@ -1,21 +1,31 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #include "Widgets/ReplayWidget.h"
+#include "Kismet/GameplayStatics.h"
 
 #include "Blueprint/WidgetTree.h"
+#include "Blueprint/WidgetLayoutLibrary.h"
 #include "Components/Border.h"
 #include "Components/Button.h"
+#include "GameFramework/PlayerController.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
 #include "Components/Image.h"
 #include "Components/Overlay.h"
 #include "Components/OverlaySlot.h"
+#include "Components/CanvasPanel.h"
+#include "Components/CanvasPanelSlot.h"
 #include "Components/SizeBox.h"
 #include "Components/Slider.h"
 #include "Components/TextBlock.h"
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
+// UFont steht in den Einstellungen nur vorwaertsdeklariert - ohne diesen Header schlaegt die
+// Umwandlung nach const UObject* im FSlateFontInfo-Konstruktor fehl.
+#include "Engine/Font.h"
 #include "Engine/Texture2D.h"
+#include "Materials/MaterialInterface.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "ReplayModule.h"
 #include "Settings/ReplayModuleSettings.h"
@@ -82,6 +92,11 @@ void UReplayWidget::NativeConstruct()
 		CloseButton->OnClicked.AddUniqueDynamic(this, &UReplayWidget::HandleCloseClicked);
 	}
 
+	if (MenuButton)
+	{
+		MenuButton->OnClicked.AddUniqueDynamic(this, &UReplayWidget::HandleMenuClicked);
+	}
+
 	if (SaveButton)
 	{
 		SaveButton->OnClicked.AddUniqueDynamic(this, &UReplayWidget::HandleSaveClicked);
@@ -94,8 +109,26 @@ void UReplayWidget::NativeConstruct()
 		TimeSlider->OnMouseCaptureEnd.AddUniqueDynamic(this, &UReplayWidget::HandleSliderCaptureEnd);
 	}
 
+	// The plugin's WBP_ReplayWindow authors its own layout, so BuildFallbackLayout - until now the only place
+	// that styled the buttons - never runs for it, and Play / speed / Save / Close stayed grey Slate buttons.
+	// Style whatever is bound here instead. The owning player is known by now, so the faction look
+	// (HudStyles) is resolved for the right player as well.
+	for (UButton* Knopf : { PlayPauseButton.Get(), SpeedButton.Get(), SaveButton.Get(), MenuButton.Get(), CloseButton.Get() })
+	{
+		if (!Knopf)
+		{
+			continue;
+		}
+		WendeKnopfstilAn(Knopf);
+		if (UTextBlock* Beschriftung = Cast<UTextBlock>(Knopf->GetContent()))
+		{
+			WendeTextstilAn(Beschriftung);
+		}
+	}
+
 	ApplyMaterials();
 	LoadReplayFromStorage();
+	PruefeSchonGespeichert();
 
 	// Try the viewport playback. It declines by itself when the recording predates unit states or the
 	// setting is off, and the widget then simply stays the minimap replay it has always been.
@@ -157,9 +190,90 @@ void UReplayWidget::NativeDestruct()
 	Super::NativeDestruct();
 }
 
+void UReplayWidget::AktualisiereVollbildgroesse()
+{
+	if (!OverlayCanvas)
+	{
+		return;
+	}
+
+	const float Skalierung = UWidgetLayoutLibrary::GetViewportScale(this);
+	if (Skalierung <= KINDA_SMALL_NUMBER)
+	{
+		return;
+	}
+
+	const FVector2D Groesse = UWidgetLayoutLibrary::GetViewportSize(this) / Skalierung;
+	if (Groesse.X < 1.f || Groesse.Y < 1.f || Groesse.Equals(LetzteVollbildgroesse, 1.f))
+	{
+		return;
+	}
+
+	LetzteVollbildgroesse = Groesse;
+	SetDesiredSizeInViewport(Groesse);
+}
+
 void UReplayWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 {
 	Super::NativeTick(MyGeometry, InDeltaTime);
+
+	// Minimap turns with the camera like the in-game one (UMinimapWidget: -90 - camera yaw): what the camera looks
+	// at stays "up". The click mapping needs nothing extra - AbsoluteToLocal already undoes the render transform.
+	if (GetDefault<UReplayModuleSettings>()->bRotateMinimapWithCamera)
+	{
+		const APlayerController* PC = GetOwningPlayer();
+		if (PC && PC->PlayerCameraManager)
+		{
+			const float Winkel = MapRotationAngle - PC->PlayerCameraManager->GetCameraRotation().Yaw;
+			if (MapImage)
+			{
+				MapImage->SetRenderTransformAngle(Winkel);
+			}
+			if (BackgroundImage)
+			{
+				BackgroundImage->SetRenderTransformAngle(Winkel);
+			}
+		}
+	}
+
+	// Bildschirmgroesse nachfuehren: ein Fenster kann waehrend der Wiedergabe skaliert werden, und
+	// eine einmal gesetzte feste Groesse waere danach falsch.
+	if (OverlayCanvas)
+	{
+		AktualisiereVollbildgroesse();
+	}
+
+	// Einmal melden, wo die beiden Rahmen wirklich gelandet sind. Erst nach dem ersten Zeichnen -
+	// vorher ist die zwischengespeicherte Geometrie leer, und eine Null wuerde wie ein Fehler aussehen.
+	if (bLageMelden && MapFrame && ControlFrame)
+	{
+		const FGeometry& Fenster = GetCachedGeometry();
+		const FGeometry& Karte = MapFrame->GetCachedGeometry();
+		const FGeometry& Leiste = ControlFrame->GetCachedGeometry();
+
+		if (Fenster.GetLocalSize().X > 1.f && Karte.GetLocalSize().X > 1.f)
+		{
+			bLageMelden = false;
+
+			// RELATIV zum Fenster rechnen. GetAbsolutePosition liefert Desktop-Koordinaten; das
+			// Spielfenster liegt selten bei 0/0, und ohne den Abzug sieht eine Ecke wie die andere aus.
+			const FVector2D FensterP  = Fenster.GetAbsolutePosition();
+			const FVector2D FensterGr = Fenster.GetAbsoluteSize();
+			const FVector2D KarteP    = Karte.GetAbsolutePosition() - FensterP;
+			const FVector2D KarteGr   = Karte.GetAbsoluteSize();
+			const FVector2D LeisteP   = Leiste.GetAbsolutePosition() - FensterP;
+			const FVector2D LeisteGr  = Leiste.GetAbsoluteSize();
+
+			// Abstaende zu den Raendern, in denen die Vorgabe direkt ablesbar ist: die Karte gehoert
+			// unten links (links und unten klein), die Bedienleiste unten mittig (links und rechts gleich).
+			UE_LOG(LogReplayModule, Display,
+				TEXT("Replay-UI Lage: Fenster %.0fx%.0f | Karte %.0fx%.0f, Rand links %.0f unten %.0f | Bedienleiste %.0fx%.0f, Rand links %.0f rechts %.0f unten %.0f"),
+				FensterGr.X, FensterGr.Y,
+				KarteGr.X, KarteGr.Y, KarteP.X, FensterGr.Y - (KarteP.Y + KarteGr.Y),
+				LeisteGr.X, LeisteGr.Y, LeisteP.X, FensterGr.X - (LeisteP.X + LeisteGr.X),
+				FensterGr.Y - (LeisteP.Y + LeisteGr.Y));
+		}
+	}
 
 	if (!bPlaying || !Recording.IsValid())
 	{
@@ -227,9 +341,18 @@ bool UReplayWidget::LoadReplayFromStorage()
 	// A recording carries its own terrain pixels only when the project stored them; otherwise the
 	// live texture on the storage subsystem is the terrain layer.
 	UTexture2D* Background = Renderer->GetBackgroundTexture();
-	if (!Background)
+	if (!Background && !Storage->bAusDateiGeladen)
 	{
+		// Nur bei einer EBEN GESPIELTEN Partie einspringen. Eine aus der Datei geladene Aufnahme wird
+		// aus dem Menue geoeffnet - die lebende Textur zeigt dann die Menuekarte statt der Karte, auf
+		// der gespielt wurde. Lieber gar kein Gelaende als das falsche.
 		Background = Storage->GetBackgroundTexture();
+	}
+
+	if (!Background && Storage->bAusDateiGeladen)
+	{
+		UE_LOG(LogReplayModule, Warning,
+			TEXT("Geladene Aufnahme ohne eigene Gelaendepixel - die Karte bleibt leer. Neu aufnehmen, dann ist das Gelaende dabei."));
 	}
 
 	if (MapMaterialInstance)
@@ -248,7 +371,9 @@ bool UReplayWidget::LoadReplayFromStorage()
 
 	if (BackgroundImage)
 	{
-		if (Background)
+		// A map material draws the terrain itself (TopographyTexture). The separate square terrain image would then
+		// show around a round map's circle - not used for the round map.
+		if (Background && !(MapMaterialInstance && GetDefault<UReplayModuleSettings>()->bRoundMinimap))
 		{
 			BackgroundImage->SetBrushFromTexture(Background, false);
 			BackgroundImage->SetVisibility(ESlateVisibility::HitTestInvisible);
@@ -447,6 +572,26 @@ void UReplayWidget::CloseReplay()
 
 	bViewportPlaybackActive = false;
 	RemoveFromParent();
+
+	// Siehe UReplayModuleSettings::MapAfterClose: nur der, der die Wiedergabe beenden durfte,
+	// reist auch - ein Gast in einer geteilten Sitzung bleibt, wo er ist.
+	if (!bMayEnd)
+	{
+		return;
+	}
+
+	const UReplayModuleSettings* Settings = GetDefault<UReplayModuleSettings>();
+	if (!Settings || Settings->MapAfterClose.IsNull())
+	{
+		return;
+	}
+
+	if (UWorld* World = GetWorld())
+	{
+		const FString Ziel = Settings->MapAfterClose.ToSoftObjectPath().GetLongPackageName();
+		UE_LOG(LogTemp, Warning, TEXT("[Replay] Schliessen fuehrt zurueck nach '%s'."), *Ziel);
+		UGameplayStatics::OpenLevel(World, FName(*Ziel));
+	}
 }
 
 void UReplayWidget::HandlePlayPauseClicked()
@@ -462,6 +607,24 @@ void UReplayWidget::HandleSpeedClicked()
 void UReplayWidget::HandleCloseClicked()
 {
 	CloseReplay();
+}
+
+void UReplayWidget::ToggleGameMenu()
+{
+	// Das Wiedergabe-Subsystem haelt die Liste der eingeklappten Menues - der Knopf soll nur
+	// umschalten, nicht selbst nach Widgets suchen.
+	if (UWorld* World = GetWorld())
+	{
+		if (UReplayPlaybackSubsystem* Playback = World->GetSubsystem<UReplayPlaybackSubsystem>())
+		{
+			Playback->ToggleGameMenu();
+		}
+	}
+}
+
+void UReplayWidget::HandleMenuClicked()
+{
+	ToggleGameMenu();
 }
 
 void UReplayWidget::HandleSliderValueChanged(float Value)
@@ -580,6 +743,25 @@ void UReplayWidget::ApplyStyleFromSettings()
 		}
 	};
 
+	// Round minimap: the project's map material and ring replace the widget's own square ones.
+	if (Settings->bRoundMinimap)
+	{
+		if (UMaterialInterface* Ring = Settings->ResolveUIMaterial(GetOwningPlayer(), UReplayModuleSettings::EReplayUIMaterial::Frame))
+		{
+			FrameMaterial = Ring;
+		}
+	}
+	if (!Settings->MinimapMaterial.IsNull())
+	{
+		if (UMaterialInterface* Karte = Settings->MinimapMaterial.LoadSynchronous())
+		{
+			MapMaterial = Karte;
+		}
+	}
+
+	// Faction look of the player (HudStyles) first, then the plain defaults.
+	if (!BorderMaterial) { BorderMaterial = Settings->ResolveUIMaterial(GetOwningPlayer(), UReplayModuleSettings::EReplayUIMaterial::Border); }
+	if (!FrameMaterial) { FrameMaterial = Settings->ResolveUIMaterial(GetOwningPlayer(), UReplayModuleSettings::EReplayUIMaterial::Frame); }
 	Uebernehmen(BorderMaterial, Settings->BorderMaterial);
 	Uebernehmen(FrameMaterial, Settings->FrameMaterial);
 	Uebernehmen(BackdropMaterial, Settings->BackdropMaterial);
@@ -800,8 +982,10 @@ void UReplayWidget::BuildFallbackLayout()
 
 			Text->SetText(Label);
 			Text->SetJustification(ETextJustify::Center);
+			WendeTextstilAn(Text);
 			Button->SetContent(Text);
 			Button->SetBackgroundColor(ReplayWidgetLayout::ButtonTint);
+			WendeKnopfstilAn(Button);
 
 			if (UHorizontalBoxSlot* ButtonSlot = Controls->AddChildToHorizontalBox(Button))
 			{
@@ -821,6 +1005,7 @@ void UReplayWidget::BuildFallbackLayout()
 		{
 			Time->SetText(LOCTEXT("ReplayTimeZero", "00:00 / 00:00"));
 			Time->SetVisibility(ESlateVisibility::HitTestInvisible);
+			WendeTextstilAn(Time);
 
 			if (UHorizontalBoxSlot* TimeSlot = Controls->AddChildToHorizontalBox(Time))
 			{
@@ -834,8 +1019,62 @@ void UReplayWidget::BuildFallbackLayout()
 
 		TObjectPtr<UTextBlock> CloseLabel = nullptr;
 		MakeButton(TEXT("SaveButton"), TEXT("SaveText"), LOCTEXT("ReplaySave", "Save"), SaveButton, SaveText);
+		MakeButton(TEXT("MenuButton"), TEXT("MenuText"), LOCTEXT("ReplayMenu", "Menu"), MenuButton, MenuText);
 		MakeButton(TEXT("CloseButton"), TEXT("CloseText"), LOCTEXT("ReplayClose", "Close"), CloseButton, CloseLabel);
 	}
+}
+
+FReply UReplayWidget::NativeOnMouseButtonDown(const FGeometry& InGeometry, const FPointerEvent& InMouseEvent)
+{
+	const UReplayModuleSettings* Settings = GetDefault<UReplayModuleSettings>();
+	if (!Settings->bMinimapClickJumpsCamera || !MapImage)
+	{
+		return Super::NativeOnMouseButtonDown(InGeometry, InMouseEvent);
+	}
+
+	// Die Geometrie der KARTE, nicht die des Fensters: das Fenster enthaelt auch Knoepfe und
+	// Beschriftungen, und ein Klick darauf wuerde die Kamera sonst irgendwohin schicken.
+	const FGeometry& Karte = MapImage->GetCachedGeometry();
+	const FVector2D Lokal = Karte.AbsoluteToLocal(InMouseEvent.GetScreenSpacePosition());
+	const FVector2D Groesse = Karte.GetLocalSize();
+
+	if (Groesse.X <= 0.0 || Groesse.Y <= 0.0
+		|| Lokal.X < 0.0 || Lokal.Y < 0.0 || Lokal.X > Groesse.X || Lokal.Y > Groesse.Y)
+	{
+		return Super::NativeOnMouseButtonDown(InGeometry, InMouseEvent);
+	}
+
+	// KEINE Ruecktransformation der Anzeigedrehung.
+	//
+	// Die Karte wird zur Anzeige um MapRotationAngle gedreht (Vorgabe -90 Grad), und der erste
+	// Versuch rechnete diese Drehung von Hand wieder heraus. Das war einmal zu viel: FGeometry
+	// rechnet AbsoluteToLocal ueber AccumulatedRenderTransform, und darin STECKT die Renderdrehung
+	// bereits. Lokal.X/Y liegen also schon im ungedrehten Raum des Bildes. Die zweite Drehung hat
+	// den Sprung um 90 Grad versetzt landen lassen - und am Vorzeichen zu drehen haette daraus nur
+	// 180 Grad gemacht.
+	//
+	// Die Achsen passen damit direkt: FReplayRecording::WorldToNormalized legt Welt-X auf U und
+	// Welt-Y auf V, und der Renderer zeichnet U als Pixel-X und V als Pixel-Y.
+	const double U = Lokal.X / Groesse.X;
+	const double V = Lokal.Y / Groesse.Y;
+
+	// Round map: the corners outside the circle show nothing, a click there must not move the camera.
+	const bool bAusserhalbKreis = Settings->bRoundMinimap && FMath::Square(U - 0.5) + FMath::Square(V - 0.5) > 0.25;
+
+	if (U < 0.0 || U > 1.0 || V < 0.0 || V > 1.0 || bAusserhalbKreis)
+	{
+		return Super::NativeOnMouseButtonDown(InGeometry, InMouseEvent);
+	}
+
+	if (UReplayPlaybackSubsystem* Playback = UReplayPlaybackSubsystem::Get(this))
+	{
+		if (Playback->JumpCameraToNormalized(static_cast<float>(U), static_cast<float>(V)))
+		{
+			return FReply::Handled();
+		}
+	}
+
+	return Super::NativeOnMouseButtonDown(InGeometry, InMouseEvent);
 }
 
 void UReplayWidget::ApplyMinimapOverlayLayout()
@@ -850,10 +1089,152 @@ void UReplayWidget::ApplyMinimapOverlayLayout()
 		MapSizeBox->SetHeightOverride(MapDisplaySize);
 	}
 
+
+	// Die Karte muss Mausklicks annehmen koennen, sonst laeuft der Klicksprung ins Leere: im
+	// Aufbau steht sie auf HitTestInvisible, damit sie Klicks an die Knoepfe darunter durchreicht.
+	if (MapImage && Settings->bMinimapClickJumpsCamera)
+	{
+		MapImage->SetVisibility(ESlateVisibility::Visible);
+	}
+
+	const FVector2D Anchor = Settings->MinimapAnchor;
+
+	// Zwei getrennte Rahmen, wenn die Blaupause eine Leinwand mitbringt.
+	//
+	// Ein Widget im Viewport hat genau EINEN Anker - Karte unten rechts und Bedienleiste unten
+	// mittig gehen damit nicht in einem Kasten. Also fuellt das Widget den Bildschirm und die
+	// Leinwand verteilt die beiden Rahmen. Ohne Leinwand bleibt es beim alten gemeinsamen Kasten,
+	// damit ein aelteres Widget nicht kaputtgeht.
+	if (OverlayCanvas && MapFrame && ControlFrame)
+	{
+		// Das Fenster MUSS den Bildschirm fuellen, sonst hat die Leinwand keine Flaeche und die
+		// Anker der beiden Rahmen zeigen ins Leere.
+		//
+		// Gemessene Falle: Anker auf (0,0,1,1) zu setzen genuegt nicht. Der Viewport-Slot bleibt
+		// dabei auf Selbstgroesse, und das Fenster schrumpfte auf den Umriss seines Inhalts - im
+		// Messlauf 837x695 statt 1280x720, weshalb Karte und Bedienleiste weiter beieinander
+		// sassen, obwohl im Log die richtigen Anker standen. Eine ausdrueckliche Groesse raeumt das
+		// aus; die Skalierung muss dabei heraus, weil SetDesiredSizeInViewport in Slate-Einheiten
+		// rechnet und GetViewportSize in Bildpunkten.
+		SetAnchorsInViewport(FAnchors(0.f, 0.f));
+		SetAlignmentInViewport(FVector2D::ZeroVector);
+		SetPositionInViewport(FVector2D::ZeroVector, false);
+		AktualisiereVollbildgroesse();
+
+		// Der Wurzelrahmen fuellt jetzt den ganzen Bildschirm - er MUSS durchsichtig sein, sonst
+		// liegt eine dunkle Scheibe ueber dem Replay, das man sehen will.
+		//
+		// Und er muss seinen Inhalt FUELLEN statt ihn zu zentrieren. Im Aufbau steht er auf
+		// HAlign_Center/VAlign_Center und schrumpft damit auf die Inhaltsgroesse - die Leinwand
+		// bekam nie die Bildschirmflaeche, und ohne Flaeche verankert sich nichts. Beide Rahmen
+		// landeten deshalb weiter irgendwo beieinander, obwohl die Anker richtig gesetzt waren.
+		if (RootBorder)
+		{
+			RootBorder->SetBrushColor(FLinearColor(0.f, 0.f, 0.f, 0.f));
+			RootBorder->SetPadding(FMargin(0.f));
+			RootBorder->SetHorizontalAlignment(HAlign_Fill);
+			RootBorder->SetVerticalAlignment(VAlign_Fill);
+
+			// Der Rahmen liegt jetzt ueber dem GANZEN Bild. Bliebe er anklickbar, schluckte er jeden
+			// Klick in die Welt - Einheiten liessen sich im Replay nicht mehr auswaehlen.
+			// SelfHitTestInvisible laesst ihn selbst durch, seine Kinder (die Karte) aber nicht.
+			RootBorder->SetVisibility(ESlateVisibility::SelfHitTestInvisible);
+
+			// Die Leinwand direkt in den Wurzelrahmen haengen. Dazwischen liegt im Aufbau eine
+			// VerticalBox, deren Slot auf Automatic steht und damit ebenfalls schrumpft.
+			if (OverlayCanvas->GetParent() != RootBorder)
+			{
+				RootBorder->SetContent(OverlayCanvas);
+			}
+
+			OverlayCanvas->SetVisibility(ESlateVisibility::SelfHitTestInvisible);
+		}
+
+		// Jeder Rahmen bekommt den Hintergrund, den vorher der Wurzelrahmen hatte - oder das
+		// eingestellte Rahmenmaterial, damit die beiden aussehen wie aus einem Guss.
+		auto Einkleiden = [this](UBorder* Rahmen)
+		{
+			if (!Rahmen)
+			{
+				return;
+			}
+
+			if (BorderMaterial)
+			{
+				Rahmen->SetBrushFromMaterial(BorderMaterial);
+			}
+			else
+			{
+				Rahmen->SetBrushColor(FLinearColor(0.f, 0.f, 0.f, 0.55f));
+			}
+
+			Rahmen->SetPadding(ReplayWidgetLayout::PanelPadding);
+		};
+
+		Einkleiden(ControlFrame);
+		if (Settings->bRoundMinimap)
+		{
+			// Round map: no square panel behind it - the ring (FrameImage) is the frame.
+			MapFrame->SetBrushColor(FLinearColor(0.f, 0.f, 0.f, 0.f));
+			MapFrame->SetPadding(FMargin(0.f));
+		}
+		else
+		{
+			Einkleiden(MapFrame);
+		}
+
+		// Der Massstab gehoert auf die RAHMEN, nicht auf das Fenster.
+		//
+		// Das Fenster fuellt jetzt den Bildschirm, und SetRenderScale skaliert um den Drehpunkt -
+		// standardmaessig die Mitte. Auf einem bildschirmfuellenden Widget zieht das beide Ecken um
+		// 10 Prozent der Bildschirmbreite nach innen; die Karte saesse dann nicht mehr in der Ecke.
+		// Je Rahmen mit dem Drehpunkt auf dem eigenen Anker bleibt jeder dort, wo er verankert ist.
+		auto Verkleinern = [Settings](UBorder* Rahmen, const FVector2D& Drehpunkt)
+		{
+			if (Rahmen)
+			{
+				Rahmen->SetRenderTransformPivot(Drehpunkt);
+				Rahmen->SetRenderScale(FVector2D(Settings->ReplayUIScale, Settings->ReplayUIScale));
+			}
+		};
+
+		Verkleinern(MapFrame, Anchor);
+		Verkleinern(ControlFrame, Settings->ControlBarAnchor);
+
+		// Karte: in die Ecke, die MinimapAnchor vorgibt (Vorgabe unten rechts).
+		if (UCanvasPanelSlot* MapSlot = Cast<UCanvasPanelSlot>(MapFrame->Slot))
+		{
+			const float Rand = Settings->MinimapCornerMargin;
+			MapSlot->SetAnchors(FAnchors(Anchor.X, Anchor.Y, Anchor.X, Anchor.Y));
+			MapSlot->SetAlignment(Anchor);
+			MapSlot->SetAutoSize(true);
+			MapSlot->SetPosition(FVector2D(Anchor.X > 0.5f ? -Rand : Rand,
+			                               Anchor.Y > 0.5f ? -Rand : Rand));
+		}
+
+		// Bedienleiste: unten mittig, mit Abstand zum Rand.
+		if (UCanvasPanelSlot* ControlSlot = Cast<UCanvasPanelSlot>(ControlFrame->Slot))
+		{
+			const FVector2D BarAnchor = Settings->ControlBarAnchor;
+			ControlSlot->SetAnchors(FAnchors(BarAnchor.X, BarAnchor.Y, BarAnchor.X, BarAnchor.Y));
+			ControlSlot->SetAlignment(BarAnchor);
+			ControlSlot->SetAutoSize(true);
+			ControlSlot->SetPosition(FVector2D(0.f,
+				BarAnchor.Y > 0.5f ? -Settings->ControlBarBottomMargin : Settings->ControlBarBottomMargin));
+		}
+
+		bLageMelden = true;
+
+		UE_LOG(LogReplayModule, Log,
+			TEXT("Replay-UI getrennt: Karte bei %.1f/%.1f (%.0f px), Bedienleiste bei %.1f/%.1f, Massstab %.2f."),
+			Anchor.X, Anchor.Y, MapDisplaySize,
+			Settings->ControlBarAnchor.X, Settings->ControlBarAnchor.Y, Settings->ReplayUIScale);
+		return;
+	}
+
 	// Anchor and alignment both take the same 0..1 pair, so (1,1) pins the bottom-right corner of the
 	// widget to the bottom-right corner of the screen. Setting only the anchor would hang the widget
 	// off the edge, which is the usual way this ends up half off-screen.
-	const FVector2D Anchor = Settings->MinimapAnchor;
 	SetAnchorsInViewport(FAnchors(Anchor.X, Anchor.Y, Anchor.X, Anchor.Y));
 	SetAlignmentInViewport(Anchor);
 
@@ -868,6 +1249,69 @@ void UReplayWidget::ApplyMinimapOverlayLayout()
 
 	UE_LOG(LogReplayModule, Log, TEXT("Minimap moved to the corner overlay (anchor %.1f/%.1f, %.0f px)."),
 		Anchor.X, Anchor.Y, MapDisplaySize);
+}
+
+void UReplayWidget::WendeKnopfstilAn(UButton* Knopf) const
+{
+	if (!Knopf)
+	{
+		return;
+	}
+
+	const UReplayModuleSettings* Settings = GetDefault<UReplayModuleSettings>();
+
+	UMaterialInterface* Normal = Settings->ResolveUIMaterial(GetOwningPlayer(), UReplayModuleSettings::EReplayUIMaterial::ButtonNormal);
+	UMaterialInterface* Hover = Settings->ResolveUIMaterial(GetOwningPlayer(), UReplayModuleSettings::EReplayUIMaterial::ButtonHovered);
+	UMaterialInterface* Pressed = Settings->ResolveUIMaterial(GetOwningPlayer(), UReplayModuleSettings::EReplayUIMaterial::ButtonPressed);
+
+	if (!Normal && !Hover && !Pressed)
+	{
+		return;
+	}
+
+	FButtonStyle Stil = Knopf->GetStyle();
+
+	auto SetzeBrush = [](FSlateBrush& Brush, UMaterialInterface* Material)
+	{
+		if (Material)
+		{
+			Brush.SetResourceObject(Material);
+			Brush.DrawAs = ESlateBrushDrawType::Image;
+			Brush.TintColor = FSlateColor(FLinearColor::White);
+		}
+	};
+
+	SetzeBrush(Stil.Normal, Normal);
+	SetzeBrush(Stil.Hovered, Hover ? Hover : Normal);
+	SetzeBrush(Stil.Pressed, Pressed ? Pressed : Normal);
+	SetzeBrush(Stil.Disabled, Normal);
+	Stil.Disabled.TintColor = FSlateColor(FLinearColor(0.35f, 0.35f, 0.38f, 1.f));
+
+	Stil.NormalPadding = FMargin(14.f, 6.f);
+	Stil.PressedPadding = FMargin(14.f, 6.f);
+
+	Knopf->SetStyle(Stil);
+
+	// Der Tint der Flaeche muss weiss bleiben, sonst faerbt er das Material ein.
+	Knopf->SetBackgroundColor(FLinearColor::White);
+}
+
+void UReplayWidget::WendeTextstilAn(UTextBlock* Text) const
+{
+	if (!Text)
+	{
+		return;
+	}
+
+	const UReplayModuleSettings* Settings = GetDefault<UReplayModuleSettings>();
+	Text->SetColorAndOpacity(FSlateColor(Settings->RowTextColor));
+
+	if (UFont* Schrift = Settings->UIFont.LoadSynchronous())
+	{
+		FSlateFontInfo Info(Schrift, static_cast<float>(Settings->RowFontSize), FName(TEXT("Default")));
+		Info.OutlineSettings.OutlineSize = 1;
+		Text->SetFont(Info);
+	}
 }
 
 FString UReplayWidget::SaveReplay()
@@ -891,10 +1335,54 @@ FString UReplayWidget::SaveReplay()
 
 	if (!SlotName.IsEmpty())
 	{
+		SperreSaveKnopf();
+	}
+
+	if (!SlotName.IsEmpty())
+	{
 		UE_LOG(LogReplayModule, Log, TEXT("Replay saved as '%s'."), *SlotName);
 	}
 
 	return SlotName;
+}
+
+void UReplayWidget::SperreSaveKnopf()
+{
+	if (!SaveButton)
+	{
+		return;
+	}
+
+	// Der Disabled-Brush wird ausdruecklich gesetzt: ein deaktivierter Knopf OHNE eigenen Brush
+	// wird in diesem Projekt UNSICHTBAR statt grau (dieselbe Falle wie bei den Faehigkeitenknoepfen).
+	FButtonStyle Stil = SaveButton->GetStyle();
+	Stil.Disabled = Stil.Normal;
+	Stil.Disabled.TintColor = FSlateColor(FLinearColor(0.35f, 0.35f, 0.38f, 1.f));
+	SaveButton->SetStyle(Stil);
+
+	SaveButton->SetIsEnabled(false);
+}
+
+void UReplayWidget::PruefeSchonGespeichert()
+{
+	// Diese Aufnahme kann laengst in einem Slot liegen - gespeichert vom Knopf auf dem
+	// Sieg-/Niederlagenschirm, oder weil sie ueberhaupt erst aus einem Slot geladen wurde.
+	//
+	// Gemeldet am 10.09.2026: "Aufgeben -> Replay speichern -> Replay ansehen" liess im
+	// Replayfenster ein zweites Mal speichern. Der Stand steht jetzt im Speicher-Subsystem an der
+	// GameInstance und ueberlebt damit auch den Kartenwechsel dazwischen.
+	const UReplayStorageSubsystem* Storage = UReplayStorageSubsystem::Get(this);
+	if (!Storage || !Storage->IsCurrentReplaySaved())
+	{
+		return;
+	}
+
+	if (SaveText)
+	{
+		SaveText->SetText(LOCTEXT("ReplaySaved", "Saved"));
+	}
+
+	SperreSaveKnopf();
 }
 
 void UReplayWidget::HandleSaveClicked()
